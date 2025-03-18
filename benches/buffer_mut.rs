@@ -3,13 +3,13 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 
 fn buffer_mut(c: &mut Criterion) {
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", target_env = "ohos"))]
     {
         // Do nothing.
         let _ = c;
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_env = "ohos")))]
     {
         use criterion::black_box;
         use softbuffer::{Context, Surface};
