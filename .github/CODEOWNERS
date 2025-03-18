@@ -21,3 +21,6 @@
 
 # X11 (no maintainer)
 /src/backends/x11.rs
+
+# OpenHarmony
+/src/backends/ohos.rs        @richerfu
