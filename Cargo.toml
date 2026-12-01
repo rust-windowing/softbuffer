@@ -49,7 +49,7 @@ bytemuck = "1.12.3"
 ndk = "0.9.0"
 
 [target.'cfg(target_env = "ohos")'.dependencies]
-ohos-native-window-binding = { version = "0.1" }
+ohos-native-window-binding = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows", target_env = "ohos")))'.dependencies]
 as-raw-xcb-connection = { version = "1.0.0", optional = true }
