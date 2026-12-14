@@ -15,8 +15,10 @@ use wayland_client::{
 };
 
 use super::State;
+use crate::error::SwResultExt;
 use crate::util;
 use crate::Pixel;
+use crate::SoftBufferError;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn create_memfile() -> File {
@@ -60,13 +62,26 @@ fn create_memfile() -> File {
     panic!("Failed to generate non-existent shm name")
 }
 
-// Round size to use for pool for given dimensions, rounding up to power of 2
-fn get_pool_size(width: i32, height: i32) -> i32 {
-    ((width * height * 4) as u32).next_power_of_two() as i32
+// Round size to use for pool for given dimensions, rounding up to power of 2.
+//
+// Returns `None` if the size doesn't fit in an `i32`, since that's the type the size is sent to
+// the compositor as.
+pub(super) fn get_pool_size(width: i32, height: i32) -> Option<i32> {
+    let size = (width as u64 * height as u64 * 4).checked_next_power_of_two()?;
+    i32::try_from(size).ok()
 }
 
 unsafe fn map_file(file: &File) -> MmapMut {
     unsafe { MmapMut::map_mut(file.as_raw_fd()).expect("Failed to map shared memory") }
+}
+
+/// Grow the file to the given size, then map it.
+fn grow_and_map(file: &File, size: i32) -> Result<MmapMut, SoftBufferError> {
+    file.set_len(size as u64)
+        .swbuf_err("Failed to set the size of the shared memory file")?;
+    // SAFETY: The file has just been grown to `size` bytes, and this module only ever grows
+    // it, so the mapping stays valid for as long as it is used.
+    Ok(unsafe { map_file(file) })
 }
 
 #[derive(Debug)]
@@ -91,14 +106,13 @@ impl WaylandBuffer {
         height: i32,
         format: wl_shm::Format,
         qh: &QueueHandle<State>,
-    ) -> Self {
+    ) -> Result<Self, SoftBufferError> {
         // Calculate size to use for shm pool
-        let pool_size = get_pool_size(width, height);
+        let pool_size = get_pool_size(width, height).swbuf_err("Buffer size is too large")?;
 
         // Create an `mmap` shared memory
         let tempfile = create_memfile();
-        let _ = tempfile.set_len(pool_size as u64);
-        let map = unsafe { map_file(&tempfile) };
+        let map = grow_and_map(&tempfile, pool_size)?;
 
         // Create wayland shm pool and buffer
         let pool = shm.create_pool(tempfile.as_fd(), pool_size, qh, ());
@@ -113,7 +127,7 @@ impl WaylandBuffer {
             released.clone(),
         );
 
-        Self {
+        Ok(Self {
             qh: qh.clone(),
             map,
             tempfile,
@@ -125,25 +139,39 @@ impl WaylandBuffer {
             format,
             released,
             age: 0,
-        }
+        })
     }
 
-    pub fn configure(&mut self, width: i32, height: i32, format: wl_shm::Format) {
+    /// Reconfigure this buffer for the given dimensions.
+    ///
+    /// If the pool has to be grown and that fails, an error is returned and this buffer is left
+    /// in its previous state.
+    pub fn configure(
+        &mut self,
+        width: i32,
+        height: i32,
+        format: wl_shm::Format,
+    ) -> Result<(), SoftBufferError> {
         // If info is the same, there's nothing to do
         if self.width != width || self.height != height || self.format != format {
-            // Destroy old buffer
-            self.buffer.destroy();
+            // Grow pool, if needed. This is done before anything else is modified, so the buffer
+            // stays usable if it fails.
+            let size = get_pool_size(width, height).swbuf_err("Buffer size is too large")?;
+            let new_pool = if size > self.pool_size {
+                Some(grow_and_map(&self.tempfile, size)?)
+            } else {
+                None
+            };
 
-            // Grow pool, if needed
-            let size = ((width * height * 4) as u32).next_power_of_two() as i32;
-            if size > self.pool_size {
-                let _ = self.tempfile.set_len(size as u64);
+            // Swap the old pool for the new one
+            if let Some(map) = new_pool {
                 self.pool.resize(size);
                 self.pool_size = size;
-                self.map = unsafe { map_file(&self.tempfile) };
+                self.map = map;
             }
 
-            // Create buffer with correct size
+            // Swap the old buffer for the new one
+            self.buffer.destroy();
             self.buffer = self.pool.create_buffer(
                 0,
                 width,
@@ -157,6 +185,8 @@ impl WaylandBuffer {
             self.height = height;
             self.format = format;
         }
+
+        Ok(())
     }
 
     pub fn attach(&self, surface: &wl_surface::WlSurface) {
@@ -213,5 +243,57 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for State {
         if let wl_buffer::Event::Release = event {
             released.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pool size is the size of the buffer, rounded up to a power of two. Sizes that do not
+    /// fit in an `i32` are rejected.
+    #[test]
+    fn pool_size() {
+        assert_eq!(get_pool_size(300, 300), Some(1 << 19));
+        assert_eq!(get_pool_size(512, 512), Some(1 << 20));
+        // Just over 2^28 pixels, so the size rounds up to 2^31. This used to wrap around to a
+        // negative size, which made `set_len` fail.
+        assert_eq!(get_pool_size(16_385, 16_384), None);
+        assert_eq!(get_pool_size(i32::MAX, i32::MAX), None);
+    }
+
+    /// Failing to grow the file is returned instead of being ignored.
+    #[test]
+    fn grow_and_map_returns_set_len_errors() {
+        // A file that is only open for reading can't be resized.
+        let path = std::env::temp_dir().join(format!(
+            "softbuffer-wayland-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let writable = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        drop(writable);
+
+        let error = grow_and_map(&read_only, 4096).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                SoftBufferError::PlatformError(Some(ref message), Some(_))
+                    if message == "Failed to set the size of the shared memory file"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(read_only.metadata().unwrap().len(), 0);
     }
 }
