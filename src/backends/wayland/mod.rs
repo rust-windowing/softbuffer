@@ -16,7 +16,7 @@ use wayland_client::{
 };
 
 mod buffer;
-use buffer::WaylandBuffer;
+use buffer::{get_pool_size, WaylandBuffer};
 
 struct State;
 
@@ -151,6 +151,9 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             (|| {
                 let width = NonZeroI32::try_from(width).ok()?;
                 let height = NonZeroI32::try_from(height).ok()?;
+                // Reject sizes whose pool does not fit in an `i32` here, so that `resize()`
+                // reports them instead of `next_buffer()` failing later.
+                get_pool_size(width.get(), height.get())?;
                 Some((width, height))
             })()
             .ok_or(SoftBufferError::SizeOutOfRange { width, height })?,
@@ -190,7 +193,7 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             }
 
             // Resize if buffer isn't large enough.
-            back.configure(width.get(), height.get(), format);
+            back.configure(width.get(), height.get(), format)?;
         } else {
             // Allocate front and back buffer
             self.buffers = Some((
@@ -200,14 +203,14 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
                     height.get(),
                     format,
                     &self.display.qh,
-                ),
+                )?,
                 WaylandBuffer::new(
                     &self.display.shm,
                     width.get(),
                     height.get(),
                     format,
                     &self.display.qh,
-                ),
+                )?,
             ));
         };
 
