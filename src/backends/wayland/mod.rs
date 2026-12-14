@@ -16,7 +16,7 @@ use wayland_client::{
 };
 
 mod buffer;
-use buffer::WaylandBuffer;
+use buffer::{get_pool_size, WaylandBuffer};
 
 struct State;
 
@@ -151,6 +151,8 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             (|| {
                 let width = NonZeroI32::try_from(width).ok()?;
                 let height = NonZeroI32::try_from(height).ok()?;
+                // The pool size is sent to the compositor as an `i32`.
+                get_pool_size(width.get(), height.get())?;
                 Some((width, height))
             })()
             .ok_or(SoftBufferError::SizeOutOfRange { width, height })?,
@@ -170,6 +172,9 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
         let (width, height) = self
             .size
             .expect("Must set size of surface before calling `next_buffer()`");
+        // Checked in `configure`.
+        let pool_size =
+            get_pool_size(width.get(), height.get()).expect("Pool size was checked in `configure`");
 
         if let Some((_front, back)) = &mut self.buffers {
             // Block if back buffer not released yet
@@ -190,7 +195,7 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             }
 
             // Resize if buffer isn't large enough.
-            back.configure(width.get(), height.get(), format);
+            back.configure(width.get(), height.get(), pool_size, format)?;
         } else {
             // Allocate front and back buffer
             self.buffers = Some((
@@ -198,16 +203,18 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
                     &self.display.shm,
                     width.get(),
                     height.get(),
+                    pool_size,
                     format,
                     &self.display.qh,
-                ),
+                )?,
                 WaylandBuffer::new(
                     &self.display.shm,
                     width.get(),
                     height.get(),
+                    pool_size,
                     format,
                     &self.display.qh,
-                ),
+                )?,
             ));
         };
 

@@ -205,6 +205,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> Surface<D, W> {
     /// - On DRM/KMS, there is no reliable and sound way to wait for the page flip to happen from within
     ///   `softbuffer`. Therefore it is the responsibility of the user to wait for the page flip before
     ///   sending another frame.
+    /// - On Wayland, this fails if the shared memory pool cannot be grown to fit the buffer. The
+    ///   buffers of the previous size stay usable.
     pub fn next_buffer(&mut self) -> Result<Buffer<'_>, SoftBufferError> {
         let alpha_mode = self.alpha_mode();
 
