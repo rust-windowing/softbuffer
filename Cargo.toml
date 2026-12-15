@@ -45,15 +45,19 @@ kms = ["dep:drm", "dep:rustix"]
 
 # Common dependencies.
 [dependencies]
-raw-window-handle = { version = "0.6", features = ["std"] }
+raw-window-handle = { version = "0.6.2", features = ["std"] }
 tracing = { version = "0.1.41", default-features = false }
 
 # Android dependencies.
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = "0.9.0"
 
+# OpenHarmony dependencies.
+[target.'cfg(target_env = "ohos")'.dependencies]
+ohos-native-window-binding = "0.3.5"
+
 # Wayland, X11 and KMS/DRM dependencies.
-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows", target_env = "ohos")))'.dependencies]
 # Common
 fastrand = { version = "2.0.0", optional = true }
 rustix = { version = "1.0.1", default-features = false, optional = true, features = [

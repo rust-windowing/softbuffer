@@ -12,10 +12,13 @@ pub(crate) mod cg;
         target_vendor = "apple",
         target_os = "redox",
         target_family = "wasm",
-        target_os = "windows"
+        target_os = "windows",
+        target_env = "ohos"
     ))
 ))]
 pub(crate) mod kms;
+#[cfg(target_env = "ohos")]
+pub(crate) mod ohos;
 #[cfg(target_os = "redox")]
 pub(crate) mod orbital;
 #[cfg(all(
@@ -25,7 +28,8 @@ pub(crate) mod orbital;
         target_vendor = "apple",
         target_os = "redox",
         target_family = "wasm",
-        target_os = "windows"
+        target_os = "windows",
+        target_env = "ohos"
     ))
 ))]
 pub(crate) mod wayland;
@@ -40,7 +44,8 @@ pub(crate) mod win32;
         target_vendor = "apple",
         target_os = "redox",
         target_family = "wasm",
-        target_os = "windows"
+        target_os = "windows",
+        target_env = "ohos"
     ))
 ))]
 pub(crate) mod x11;
