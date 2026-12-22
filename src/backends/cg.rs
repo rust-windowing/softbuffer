@@ -525,10 +525,10 @@ impl BufferInterface for BufferImpl<'_> {
         let (front, rest) = buffers.split_first_mut().unwrap();
         front.age = 1; // This buffer (previously the back buffer) was just rendered into.
 
-        // Bump the age of the other buffers.
+        // Bump the age of the other buffers, which stops at `u8::MAX` (too old to be told apart).
         for buffer in rest {
             if buffer.age != 0 {
-                buffer.age += 1;
+                buffer.age = buffer.age.saturating_add(1);
             }
         }
 
