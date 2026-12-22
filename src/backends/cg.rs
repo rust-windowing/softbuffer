@@ -109,12 +109,12 @@ pub struct CGImpl<D, W> {
     color_space: CFRetained<CGColorSpace>,
     /// The buffers that we may render into.
     ///
-    /// This contains an unbounded number of buffers, since we don't get any feedback from
-    /// QuartzCore about when it's done using the buffer, other than the IOSurface's `is_in_use`
-    /// (which is a weak signal). Three buffers should be enough, though theoretically there might
-    /// be cases where QuartzCore would have a multi-stage pipeline where it processes the surface
-    /// in more steps (and such things might change depending on OS version), so we do this to be
-    /// safe.
+    /// We don't get any feedback from QuartzCore about when it's done using a buffer, other than
+    /// the IOSurface's `is_in_use` (which is a weak signal). Three buffers should be enough, though
+    /// theoretically there might be cases where QuartzCore would have a multi-stage pipeline where
+    /// it processes the surface in more steps (and such things might change depending on OS
+    /// version), so more are made while it holds these, up to [`MAX_BUFFERS`]. They are kept, and
+    /// drawn into in turn with the rest.
     ///
     /// Anecdotally, if the user renders 3 times within a single frame (which they probably
     /// shouldn't do, but would be safe), we end up needing 5 buffers.
@@ -375,9 +375,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
     }
 
     fn next_buffer(&mut self, _alpha_mode: AlphaMode) -> Result<BufferImpl<'_>, SoftBufferError> {
-        // If the back buffer might be in use by the compositor, allocate a new buffer.
+        // If the back buffer might be in use by the compositor, draw into another one.
         //
-        // TODO: Add an `unsafe` option to disable this, and always assume 2 (or 3?) buffers?
         // TODO: Is this actually the check we want to do? It seems like the compositor doesn't
         // properly set the usage state when the application loses focus, even if you continue
         // rendering there?
@@ -389,20 +388,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
         //
         // Another option would be to block here waiting for the buffer to no longer be in use.
         if self.buffers.last().unwrap().surface.is_in_use() {
-            let write_combine_cache = false;
-            let properties = Buffer::properties(
-                self.width,
-                self.height,
-                kCVPixelFormatType_32BGRA,
-                4,
-                write_combine_cache,
-            );
-            let buffer = Buffer::new(&properties);
-            buffer.set_color_space(&self.color_space);
-            self.buffers.push(buffer);
-            // This should have no effect on latency, but it will affect the `buffer.age()` that
-            // users see, and unbounded allocation is undesirable too, so we should try to avoid it.
-            tracing::warn!("had to allocate extra buffer in `next_buffer`, you might be rendering faster than the display rate?");
+            self.find_back_buffer();
         }
 
         // Lock the back buffer to allow writing to it.
@@ -414,6 +400,67 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
             buffers: &mut self.buffers,
             layer: &mut self.layer,
         })
+    }
+}
+
+/// The most buffers made while the compositor holds the rest.
+///
+/// Anecdotally, rendering 3 times within a single frame needs 5.
+const MAX_BUFFERS: usize = 5;
+
+impl<D, W> CGImpl<D, W> {
+    /// Makes a buffer the compositor isn't using the back buffer, the back buffer being in use.
+    ///
+    /// Any free buffer will do, not only a new one: while a window is minimized, hidden or on
+    /// another Space, the compositor keeps holding an older buffer, which would be the back buffer
+    /// again after each present, so a new one was made every frame and never freed (thousands a
+    /// minute, observed on macOS 26).
+    ///
+    /// The free buffer presented longest ago is taken, as the back buffer would have been, so the
+    /// buffers are still drawn into in turn. The front buffer, on `CALayer.contents`, never is. A
+    /// new one is made only if none is free, up to [`MAX_BUFFERS`]; past that, the oldest is drawn
+    /// into again, though it may still be held.
+    fn find_back_buffer(&mut self) {
+        let free = self
+            .buffers
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, buffer)| !buffer.surface.is_in_use())
+            .max_by_key(|(_, buffer)| buffer.age)
+            .map(|(index, _)| index);
+        let index = match free {
+            Some(index) => index,
+            None if self.buffers.len() < MAX_BUFFERS => {
+                let write_combine_cache = false;
+                let properties = Buffer::properties(
+                    self.width,
+                    self.height,
+                    kCVPixelFormatType_32BGRA,
+                    4,
+                    write_combine_cache,
+                );
+                let buffer = Buffer::new(&properties);
+                buffer.set_color_space(&self.color_space);
+                self.buffers.push(buffer);
+                // This should have no effect on latency, but it will affect the `buffer.age()`
+                // that users see, so we should try to avoid it.
+                tracing::warn!("had to allocate extra buffer in `next_buffer`, you might be rendering faster than the display rate?");
+                return;
+            }
+            None => {
+                tracing::trace!("every buffer is in use, drawing into the oldest");
+                self.buffers
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .max_by_key(|(_, buffer)| buffer.age)
+                    .map(|(index, _)| index)
+                    .unwrap()
+            }
+        };
+        let buffer = self.buffers.remove(index);
+        self.buffers.push(buffer);
     }
 }
 
@@ -638,8 +685,8 @@ impl Buffer {
     ///
     /// Must only be called on the back buffer.
     unsafe fn data(&mut self) -> &mut [Pixel] {
-        // Should've been verified by `next_buffer` above.
-        debug_assert!(!self.surface.is_in_use());
+        // Usually free, as `next_buffer` chose it; but past `MAX_BUFFERS` held at once, one in use
+        // is drawn into again.
 
         let num_bytes = self.surface.bytes_per_row() * self.surface.height();
         let ptr = self.surface.base_address().cast::<Pixel>();
@@ -651,7 +698,7 @@ impl Buffer {
         // to it. Since we re-use buffers, the buffer _might_ be read by the compositor while we write
         // to it - this is still sound on our side, though it might cause tearing, depending on when
         // the memory is flushed by the kernel, so we try to prevent it by checking `is_in_use`, and
-        // allocating new buffers in that case.
+        // choosing another buffer in that case.
         unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), num_bytes / size_of::<Pixel>()) }
     }
 }
