@@ -646,7 +646,7 @@ impl Buffer {
         // This is a "value" we can change at runtime, not a "property" that is fixed at creation.
         unsafe {
             self.surface
-                .set_value(kIOSurfaceColorSpace, &*color_space.property_list().unwrap())
+                .set_value(kIOSurfaceColorSpace, &color_space.property_list().unwrap())
         }
 
         // Other valid values are:
