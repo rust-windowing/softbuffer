@@ -113,8 +113,8 @@ pub struct CGImpl<D, W> {
     /// the IOSurface's `is_in_use` (which is a weak signal). Three buffers should be enough, though
     /// theoretically there might be cases where QuartzCore would have a multi-stage pipeline where
     /// it processes the surface in more steps (and such things might change depending on OS
-    /// version), so more are made while it holds these, up to [`MAX_BUFFERS`]. They are kept, and
-    /// drawn into in turn with the rest.
+    /// version), so more are made while it holds these, up to [`MAX_BUFFERS`], and let go of again
+    /// once they have gone unused for a while.
     ///
     /// Anecdotally, if the user renders 3 times within a single frame (which they probably
     /// shouldn't do, but would be safe), we end up needing 5 buffers.
@@ -387,9 +387,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
         // https://developer.apple.com/library/archive/documentation/GraphicsImaging/Conceptual/CoreVideo/CVProg_Concepts/CVProg_Concepts.html#//apple_ref/doc/uid/TP40001536-CH202-DontLinkElementID_2
         //
         // Another option would be to block here waiting for the buffer to no longer be in use.
-        if self.buffers.last().unwrap().surface.is_in_use() {
-            self.find_back_buffer();
-        }
+        self.find_back_buffer();
+        self.trim_buffers();
 
         // Lock the back buffer to allow writing to it.
         //
@@ -403,23 +402,32 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
     }
 }
 
+/// How many buffers are kept however long the rest go unused: the front buffer, assigned to
+/// `CALayer.contents`; the one the compositor may still be drawing from; and the back buffer.
+const KEPT_BUFFERS: usize = 3;
+
+/// How many presents a buffer beyond [`KEPT_BUFFERS`] goes unused before it is let go of: about a
+/// second at 60 Hz, so one the compositor needs now and then isn't made again each time.
+const UNUSED_PRESENTS: u8 = 60;
+
 /// The most buffers made while the compositor holds the rest.
 ///
 /// Anecdotally, rendering 3 times within a single frame needs 5.
 const MAX_BUFFERS: usize = 5;
 
 impl<D, W> CGImpl<D, W> {
-    /// Makes a buffer the compositor isn't using the back buffer, the back buffer being in use.
+    /// Makes the buffer to draw into next the back buffer.
     ///
     /// Any free buffer will do, not only a new one: while a window is minimized, hidden or on
     /// another Space, the compositor keeps holding an older buffer, which would be the back buffer
     /// again after each present, so a new one was made every frame and never freed (thousands a
     /// minute, observed on macOS 26).
     ///
-    /// The free buffer presented longest ago is taken, as the back buffer would have been, so the
-    /// buffers are still drawn into in turn. The front buffer, on `CALayer.contents`, never is. A
-    /// new one is made only if none is free, up to [`MAX_BUFFERS`]; past that, the oldest is drawn
-    /// into again, though it may still be held.
+    /// The free buffer presented most recently is taken, as its contents are the closest to what
+    /// is drawn next: as few buffers are drawn into as the compositor lets go of in time, two when
+    /// it keeps up. The front buffer, on `CALayer.contents`, never is, as the compositor may not
+    /// have taken it yet. A new one is made only if none is free, up to [`MAX_BUFFERS`]; past
+    /// that, the oldest is drawn into again, though it may still be held.
     fn find_back_buffer(&mut self) {
         let free = self
             .buffers
@@ -427,7 +435,8 @@ impl<D, W> CGImpl<D, W> {
             .enumerate()
             .skip(1)
             .filter(|(_, buffer)| !buffer.surface.is_in_use())
-            .max_by_key(|(_, buffer)| buffer.age)
+            // An age of zero is unknown contents, worse than any other.
+            .min_by_key(|(_, buffer)| buffer.age.wrapping_sub(1))
             .map(|(index, _)| index);
         let index = match free {
             Some(index) => index,
@@ -461,6 +470,25 @@ impl<D, W> CGImpl<D, W> {
         };
         let buffer = self.buffers.remove(index);
         self.buffers.push(buffer);
+    }
+
+    /// Lets go of buffers beyond [`KEPT_BUFFERS`] once they have gone [`UNUSED_PRESENTS`] unused
+    /// and the compositor no longer holds them. The front and back buffers are kept.
+    fn trim_buffers(&mut self) {
+        while self.buffers.len() > KEPT_BUFFERS {
+            let back = self.buffers.len() - 1;
+            let stalest = (1..back)
+                .filter(|&index| {
+                    let buffer = &self.buffers[index];
+                    // An age of zero, never presented, counts as the oldest.
+                    buffer.age.wrapping_sub(1) >= UNUSED_PRESENTS && !buffer.surface.is_in_use()
+                })
+                .max_by_key(|&index| self.buffers[index].age.wrapping_sub(1));
+            let Some(index) = stalest else {
+                break;
+            };
+            self.buffers.remove(index);
+        }
     }
 }
 
