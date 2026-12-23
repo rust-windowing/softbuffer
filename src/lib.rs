@@ -197,7 +197,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> Surface<D, W> {
     ///
     /// The size must be set with [`Surface::resize`] or [`Surface::configure`] first.
     ///
-    /// The contents of the buffer may be zeroed, or may contain a previous frame. Call
+    /// The contents of the buffer may be garbage, or may contain a previous frame. Call
     /// [`Buffer::age`] to determine this.
     ///
     /// ## Platform Dependent Behavior
@@ -271,33 +271,9 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> HasWindowHandle for Surface<D, W> 
 ///
 /// # Reading buffer data
 ///
-/// Reading from buffer data may perform very poorly, as the underlying storage of zero-copy
-/// buffers, where implemented, may set options optimized for CPU writes, that allows them to bypass
-/// certain caches and avoid cache pollution.
-///
-/// As such, when rendering, you should always set the pixel in its entirety:
-///
-/// ```
-/// # use softbuffer::Pixel;
-/// # let pixel = &mut Pixel::default();
-/// # let (red, green, blue) = (0x11, 0x22, 0x33);
-/// *pixel = Pixel::new_rgb(red, green, blue);
-/// ```
-///
-/// Instead of e.g. something like:
-///
-/// ```
-/// # use softbuffer::Pixel;
-/// # let pixel = &mut Pixel::default();
-/// # let (red, green, blue) = (0x11, 0x22, 0x33);
-/// // DISCOURAGED!
-/// *pixel = Pixel::default(); // Clear
-/// pixel.r |= red;
-/// pixel.g |= green;
-/// pixel.b |= blue;
-/// ```
-///
-/// To discourage reading from the buffer, `&self -> &[u8]` methods are intentionally not provided.
+/// The API of this is simplified for writing to buffer data, so various `&self -> &[X]` methods are
+/// intentionally not provided. You can still read from the buffer data via. the `&mut self` methods
+/// though.
 ///
 /// # Platform dependent behavior
 ///
@@ -420,20 +396,20 @@ impl Buffer<'_> {
     }
 }
 
-/// Helper methods for writing to the buffer as RGBA pixel data.
+/// Helper methods for writing to the buffer's "raw" data.
 impl Buffer<'_> {
-    /// Get a mutable reference to the buffer's pixels.
+    /// Access the buffer's data as a `u8` slice.
     ///
-    /// The size of the returned slice is `buffer.byte_stride() * buffer.height() / 4`.
+    /// The size of the returned slice is `buffer.byte_stride() * buffer.height()`, and it is
+    /// guaranteed to have an alignment of at least 4.
     ///
     /// # Examples
     ///
-    /// Clear the buffer with red.
+    /// Zero the buffer.
     ///
     /// ```no_run
-    /// # use softbuffer::{Buffer, Pixel};
-    /// # let buffer: Buffer<'_> = unimplemented!();
-    /// buffer.pixels().fill(Pixel::new_rgb(0xff, 0x00, 0x00));
+    /// # let buffer: softbuffer::Buffer<'_> = unimplemented!();
+    /// buffer.data_u8().fill(0x00);
     /// ```
     ///
     /// Render to a slice of `[u8; 4]`s. This might be useful for library authors that want to
@@ -470,18 +446,18 @@ impl Buffer<'_> {
     /// let width = buffer.width().get();
     /// let height = buffer.height().get();
     ///
-    /// if PixelFormat::Rgba.is_default()
+    /// if PixelFormat::Rgba8.is_default()
     ///     && buffer.byte_stride().get() == width * 4
     ///     && buffer.alpha_mode() == AlphaMode::Ignored
     /// {
     ///     // Use zero-copy implementation when possible.
     ///
-    ///     // SAFETY: `Pixel` can be reinterpreted as `[u8; 4]`.
-    ///     let pixels = unsafe { std::mem::transmute::<&mut [Pixel], &mut [[u8; 4]]>(buffer.pixels()) };
+    ///     // Reinterpret data from `&mut [u8]` to `&mut [[u8; 4]]`.
+    ///     let pixels = buffer.data_u8().as_chunks_mut::<4>().0;
     ///     // CORRECTNESS: We just checked that:
-    ///     // - The format is RGBA.
-    ///     // - The `stride == width * 4`.
-    ///     // - The alpha channel is ignored (A -> X).
+    ///     // - Format is RGBA.
+    ///     // - `stride == width * 4`.
+    ///     // - Alpha channel is ignored (A -> X).
     ///     //
     ///     // So we can correctly render in the user's expected simplified RGBX format.
     ///     render(pixels, width, height);
@@ -504,7 +480,70 @@ impl Buffer<'_> {
     ///     }
     /// }
     ///
-    /// buffer.present();
+    /// buffer.present().unwrap();
+    /// ```
+    #[inline]
+    pub fn data_u8(&mut self) -> &mut [u8] {
+        let data = self.buffer_impl.pixels_mut();
+        // SAFETY: `u32` can be reinterpreted as 4 `u8`s.
+        unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), data.len() * 4) }
+    }
+
+    /// Iterate over each row of the buffer's data as `u8` subslices.
+    ///
+    /// Each slice returned from the iterator has a length of `buffer.byte_stride()` and alignment
+    /// of at least 4.
+    ///
+    /// # Examples
+    ///
+    /// Work with the data as individual `u8` components:
+    ///
+    /// ```no_run
+    /// use softbuffer::PixelFormat;
+    ///
+    /// # let buffer: softbuffer::Buffer<'_> = unimplemented!();
+    /// for row in buffer.rows_u8() {
+    ///     // Ignore remaining pixels, each row should have at least `4` elements.
+    ///     let (row, _remainder) = row.as_chunks_mut::<4>();
+    ///
+    ///     for [b0, b1, b2, b3] in row {
+    ///         let [r, g, b, a] = match PixelFormat::default() {
+    ///             PixelFormat::Bgra8 => [b2, b1, b0, b3],
+    ///             PixelFormat::Rgba8 => [b0, b1, b2, b3],
+    ///             format => unimplemented!("unknown default pixel format: {format:?}"),
+    ///         };
+    ///         // Write a red pixel.
+    ///         *r = 0xff;
+    ///         *b = 0x00;
+    ///         *g = 0x00;
+    ///         *a = 0x00;
+    ///     }
+    /// }
+    /// ```
+    #[inline]
+    pub fn rows_u8(&mut self) -> impl DoubleEndedIterator<Item = &mut [u8]> + ExactSizeIterator {
+        let byte_stride = self.byte_stride().get() as usize;
+        let data = self.data_u8();
+        assert_eq!(data.len() % byte_stride, 0, "must be multiple of stride");
+        // NOTE: This won't panic because `byte_stride` came from `NonZeroU32`
+        data.chunks_mut(byte_stride)
+    }
+}
+
+/// Helper methods for writing to the buffer as RGBA pixel data.
+impl Buffer<'_> {
+    /// Get a mutable reference to the buffer's pixels.
+    ///
+    /// The size of the returned slice is `buffer.byte_stride() * buffer.height() / 4`.
+    ///
+    /// # Examples
+    ///
+    /// Clear the buffer with red.
+    ///
+    /// ```no_run
+    /// # use softbuffer::{Buffer, Pixel};
+    /// # let buffer: Buffer<'_> = unimplemented!();
+    /// buffer.pixels().fill(Pixel::new_rgb(0xff, 0x00, 0x00));
     /// ```
     pub fn pixels(&mut self) -> &mut [Pixel] {
         self.buffer_impl.pixels_mut()
@@ -658,6 +697,50 @@ pub enum AlphaMode {
     ///
     /// - Android, DRM/KMS, Orbital, Wayland, Windows, X11: Supported.
     /// - macOS/iOS and Web: Cannot be supported in a zero-copy manner.
+    ///
+    /// # Example
+    ///
+    /// Write to the buffer as-if it had [`AlphaMode::Ignored`], and convert afterwards if
+    /// necessary (in case the buffer only supports `AlphaMode::Opaque`).
+    ///
+    /// ```no_run
+    /// use softbuffer::{AlphaMode, Pixel};
+    ///
+    /// # let surface: softbuffer::Surface<
+    /// #     std::sync::Arc<dyn raw_window_handle::HasDisplayHandle>,
+    /// #     std::sync::Arc<dyn raw_window_handle::HasWindowHandle>,
+    /// # > = todo!();
+    /// # let width = std::num::NonZero::new(1).unwrap();
+    /// # let height = std::num::NonZero::new(1).unwrap();
+    ///
+    /// // At startup:
+    /// if surface.supports_alpha_mode(AlphaMode::Ignored) {
+    ///     surface.configure(width, height, AlphaMode::Ignored).unwrap();
+    /// } else {
+    ///     surface.configure(width, height, AlphaMode::Opaque).unwrap();
+    /// }
+    ///
+    /// // Each draw:
+    /// let buffer = surface.next_buffer().unwrap();
+    ///
+    /// for row in buffer.pixel_rows() {
+    ///     for pixel in row {
+    ///         // Write red pixels with an arbitrary alpha value.
+    ///         *pixel = Pixel::new_rgba(0xff, 0x00, 0x00, 0x7f);
+    ///     }
+    /// }
+    ///
+    /// // Convert the alpha mode of the buffer in place.
+    /// if buffer.alpha_mode() == AlphaMode::Opaque {
+    ///     for pixel in buffer.pixels() {
+    ///         // TODO: SIMD-optimize this somehow? Or maybe autovectorization is good enough?
+    ///         pixel.a = 0xff;
+    ///     }
+    /// }
+    ///
+    /// // Alpha value is ignored, either by compositor or by us above.
+    /// buffer.present().unwrap();
+    /// ```
     Ignored,
     /// The non-alpha channels are expected to already have been multiplied by the alpha channel.
     ///
@@ -667,6 +750,7 @@ pub enum AlphaMode {
     /// - Web: Not yet supported (TODO `ImageBitmap`).
     /// - Android, Orbital, Windows and X11: Not supported (yet unknown if they can be, feel
     ///   free to open an issue about it).
+    /// - macOS/iOS: Not supported (doesn't seem to work with additive values).
     #[doc(alias = "Associated")]
     Premultiplied,
     /// The non-alpha channels are not expected to already be multiplied by the alpha channel;

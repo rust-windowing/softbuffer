@@ -3,13 +3,13 @@ use crate::error::InitError;
 use crate::{backend_interface::*, AlphaMode};
 use crate::{Pixel, Rect, SoftBufferError};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadMarker, Message};
 use objc2_core_foundation::{CFMutableDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint};
 use objc2_core_graphics::CGColorSpace;
 use objc2_foundation::{
     ns_string, NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
-    NSKeyValueObservingOptions, NSNumber, NSObject, NSObjectNSKeyValueObserverRegistration,
+    NSKeyValueObservingOptions, NSNull, NSNumber, NSObject, NSObjectNSKeyValueObserverRegistration,
     NSString, NSValue,
 };
 use objc2_io_surface::{
@@ -141,6 +141,9 @@ impl<D, W> Drop for CGImpl<D, W> {
             self.root_layer
                 .removeObserver_forKeyPath(&self.observer, ns_string!("bounds"));
         }
+
+        // Remove the layer we created from the root layer.
+        self.layer.removeFromSuperlayer();
     }
 }
 
@@ -189,6 +192,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
 
         // Add a sublayer, to avoid interfering with the root layer, since setting the contents of
         // e.g. a view-controlled layer is brittle.
+        //
+        // This layer is removed from the root layer when the surface is `Drop`ped.
         let layer = CALayer::new();
         root_layer.addSublayer(&layer);
 
@@ -247,6 +252,17 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
 
         // Default alpha mode is opaque.
         layer.setOpaque(true);
+
+        // The CALayer has a default action associated with a change in the layer contents, causing
+        // a quarter second fade transition to happen every time a new buffer is applied.
+        //
+        // We avoid this by setting the action for the "contents" key to NULL.
+        //
+        // TODO(madsmtm): Do we want to do the same for bounds/contentsScale for smoother resizing?
+        layer.setActions(Some(&NSDictionary::from_slices(
+            &[ns_string!("contents")],
+            &[ProtocolObject::from_ref(&*NSNull::null())],
+        )));
 
         // The color space we're using. Initialize it here to reduce work later on.
         // TODO: Allow setting this to something else?
@@ -469,11 +485,9 @@ impl BufferInterface for BufferImpl<'_> {
             }
         }
 
-        // The CALayer has a default action associated with a change in the layer contents, causing
-        // a quarter second fade transition to happen every time a new buffer is applied. This can
-        // be avoided by wrapping the operation in a transaction and disabling all actions.
+        // Wrap layer modifications in a transaction. Unclear if we should keep doing this, see
+        // <https://github.com/rust-windowing/softbuffer/pull/275> for discussion about this.
         CATransaction::begin();
-        CATransaction::setDisableActions(true);
 
         // SAFETY: We set `CALayer.contents` to an `IOSurface`, which is an undocumented option, but
         // it's done in browsers and GDK:

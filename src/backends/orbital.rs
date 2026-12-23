@@ -1,6 +1,6 @@
 use crate::error::InitError;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, OrbitalWindowHandle, RawWindowHandle};
-use std::{cmp, marker::PhantomData, num::NonZeroU32, slice, str};
+use std::{marker::PhantomData, num::NonZeroU32, slice, str};
 
 use crate::backend_interface::*;
 use crate::{util, AlphaMode, Pixel, Rect, SoftBufferError};
@@ -13,22 +13,24 @@ struct OrbitalMap {
 }
 
 impl OrbitalMap {
-    unsafe fn new(fd: usize, size_unaligned: usize) -> syscall::Result<Self> {
+    unsafe fn new(fd: usize, size_unaligned: usize) -> std::io::Result<Self> {
+        // from redox_syscall
+        const PAGE_SIZE: usize = 4096;
         // Page align size
-        let pages = (size_unaligned + syscall::PAGE_SIZE - 1) / syscall::PAGE_SIZE;
-        let size = pages * syscall::PAGE_SIZE;
+        let pages = (size_unaligned + PAGE_SIZE - 1) / PAGE_SIZE;
+        let size = pages * PAGE_SIZE;
 
         // Map window buffer
         let address = unsafe {
-            syscall::fmap(
+            libredox::call::mmap(libredox::call::MmapArgs {
+                addr: core::ptr::null_mut(),
+                length: size,
+                prot: libredox::flag::PROT_READ | libredox::flag::PROT_WRITE,
+                flags: libredox::flag::MAP_SHARED,
                 fd,
-                &syscall::Map {
-                    offset: 0,
-                    size,
-                    flags: syscall::PROT_READ | syscall::PROT_WRITE | syscall::MAP_SHARED,
-                    address: 0,
-                },
-            )?
+                offset: 0,
+            })?
+            .addr()
         };
 
         Ok(Self {
@@ -47,7 +49,8 @@ impl Drop for OrbitalMap {
     fn drop(&mut self) {
         unsafe {
             // Unmap window buffer on drop
-            syscall::funmap(self.address, self.size).expect("failed to unmap orbital window");
+            libredox::call::munmap(self.address as _, self.size)
+                .expect("failed to unmap orbital window");
         }
     }
 }
@@ -132,7 +135,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Orbital
             )
         } else {
             Pixels::Buffer(util::PixelBuffer(vec![
-                Pixel::default();
+                Pixel::INIT;
                 self.width as usize
                     * self.height as usize
             ]))
@@ -190,15 +193,15 @@ impl BufferInterface for BufferImpl<'_> {
         }
     }
 
-    fn present_with_damage(self, _damage: &[Rect]) -> Result<(), SoftBufferError> {
+    fn present_with_damage(self, damage: &[Rect]) -> Result<(), SoftBufferError> {
         match self.pixels {
             Pixels::Mapping(mapping) => {
                 drop(mapping);
-                syscall::fsync(self.window_fd).expect("failed to sync orbital window");
+                libredox::call::fsync(self.window_fd).expect("failed to sync orbital window");
                 *self.presented = true;
             }
             Pixels::Buffer(buffer) => {
-                set_buffer(self.window_fd, &buffer, self.width, self.height);
+                set_buffer(self.window_fd, &buffer, self.width, self.height, damage);
             }
         }
 
@@ -212,7 +215,7 @@ fn window_size(window_fd: usize) -> (usize, usize) {
     let mut window_height = 0;
 
     let mut buf: [u8; 4096] = [0; 4096];
-    let count = syscall::fpath(window_fd, &mut buf).unwrap();
+    let count = libredox::call::fpath(window_fd, &mut buf).unwrap();
     let path = str::from_utf8(&buf[..count]).unwrap();
     // orbital:/x/y/w/h/t
     let mut parts = path.split('/').skip(3);
@@ -226,11 +229,22 @@ fn window_size(window_fd: usize) -> (usize, usize) {
     (window_width, window_height)
 }
 
-fn set_buffer(window_fd: usize, buffer: &[Pixel], width_u32: u32, height_u32: u32) {
+fn set_buffer(
+    window_fd: usize,
+    buffer: &[Pixel],
+    width_u32: u32,
+    _height_u32: u32,
+    damage: &[Rect],
+) {
     // Read the current width and size
     let (window_width, window_height) = window_size(window_fd);
 
-    {
+    let Some(urect) = util::union_damage(damage) else {
+        libredox::call::fsync(window_fd).expect("failed to sync orbital window");
+        return;
+    };
+
+    let damage_buf = {
         // Map window buffer
         let mut window_map =
             unsafe { OrbitalMap::new(window_fd, window_width * window_height * 4) }
@@ -240,21 +254,26 @@ fn set_buffer(window_fd: usize, buffer: &[Pixel], width_u32: u32, height_u32: u3
         // https://docs.rs/orbclient/0.3.48/src/orbclient/color.rs.html#25-29
         let window_data = unsafe { window_map.data_mut() };
 
-        // Copy each line, cropping to fit
         let width = width_u32 as usize;
-        let height = height_u32 as usize;
-        let min_width = cmp::min(width, window_width);
-        let min_height = cmp::min(height, window_height);
-        for y in 0..min_height {
-            let offset_buffer = y * width;
-            let offset_data = y * window_width;
-            window_data[offset_data..offset_data + min_width]
-                .copy_from_slice(&buffer[offset_buffer..offset_buffer + min_width]);
+
+        let x = urect.x as usize;
+        let y = urect.y as usize;
+        let w = (urect.width.get() as usize).min(window_width.saturating_sub(x));
+        let h = (urect.height.get() as usize).min(window_height.saturating_sub(y));
+
+        for (src_row, dst_row) in buffer
+            .chunks_exact(width)
+            .zip(window_data.chunks_exact_mut(window_width))
+            .skip(y)
+            .take(h)
+        {
+            dst_row[x..x + w].copy_from_slice(&src_row[x..x + w]);
         }
 
+        format!("Y,{},{},{},{}", x, y, w, h)
         // Window buffer map is dropped here
-    }
+    };
 
     // Tell orbital to show the latest window data
-    syscall::fsync(window_fd).expect("failed to sync orbital window");
+    libredox::call::write(window_fd, damage_buf.as_bytes()).expect("failed to sync orbital window");
 }
